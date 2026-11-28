@@ -71,6 +71,17 @@ The first Quick, Region or Deep scan downloads the StreetCLIP model (roughly
 1.7 GB). Later scans reuse the cached model. The first run may take several
 minutes depending on your internet connection and hardware.
 
+## Run the offline tests
+
+From the project folder with the virtual environment active:
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+These tests cover local image loading and image-stat calculations. They do not
+benchmark or certify the model's geographic accuracy.
+
 ## Build a Windows executable
 
 After the app works from Python:
