@@ -114,7 +114,7 @@ class GeoHelper(tk.Tk):
         self.image_meta.pack(side="right")
 
         self.preview = tk.Label(
-            source, text="DROP A SCREENSHOT HERE\n\n—or use LOAD SCREENSHOT above",
+            source, text="NO SCREENSHOT LOADED\n\nUse LOAD SCREENSHOT above to choose an image.",
             bg="#080d14", fg=MUTED, font=("Consolas", 11),
             justify="center", bd=0
         )
@@ -202,11 +202,12 @@ class GeoHelper(tk.Tk):
         try:
             image = Image.open(self.image_path)
             image = ImageOps.exif_transpose(image).convert("RGB")
+            original_size = image.size
             image.thumbnail((900, 650))
             self.preview_ref = ImageTk.PhotoImage(image)
             self.preview.configure(image=self.preview_ref, text="")
             self.file_name.configure(text=self.image_path.name)
-            self.image_meta.configure(text=f"{image.width} × {image.height}")
+            self.image_meta.configure(text=f"{original_size[0]} × {original_size[1]}")
             self.status.configure(text="●  IMAGE READY", fg=ACCENT)
             self._set_text("Screenshot loaded. Select a mode and run analysis.")
             self._empty_candidate_rows()
@@ -230,11 +231,13 @@ class GeoHelper(tk.Tk):
             "download its model files (about 1.7 GB). This is a one-time setup "
             "for the local model cache. The window may take a little while."
         )
-        threading.Thread(target=self._worker, daemon=True).start()
+        selected_path = self.image_path
+        selected_mode = self.mode.get()
+        threading.Thread(target=self._worker, args=(selected_path, selected_mode), daemon=True).start()
 
-    def _worker(self):
+    def _worker(self, selected_path, selected_mode):
         try:
-            result = scan_image(self.image_path, self.mode.get())
+            result = scan_image(selected_path, selected_mode)
             self.after(0, lambda: self._show_result(result))
         except Exception as exc:
             self.after(0, lambda error=str(exc): self._show_error(error))
