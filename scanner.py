@@ -1,15 +1,50 @@
-"""Offline screenshot clue extraction for GeoHelper.
+"""GeoHelper's local screenshot analysis engine.
 
-This module deliberately reports observable clues rather than pretending to
-identify an exact location. OCR requires the separate Tesseract executable.
+StreetCLIP is used only for broad country / directional-region suggestions.
+Its softmax values are relative candidate scores, not calibrated probabilities.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageOps, ImageStat
+
+MODEL_ID = "geolocal/StreetCLIP"
+
+COUNTRIES = [
+    "Albania", "Andorra", "Argentina", "Australia", "Austria", "Bangladesh",
+    "Belgium", "Bhutan", "Bolivia", "Bosnia and Herzegovina", "Botswana",
+    "Brazil", "Bulgaria", "Cambodia", "Canada", "Chile", "Colombia",
+    "Costa Rica", "Croatia", "Czechia", "Denmark", "Dominican Republic",
+    "Ecuador", "Egypt", "Estonia", "Eswatini", "Finland", "France",
+    "Germany", "Ghana", "Greece", "Guatemala", "Hungary", "Iceland",
+    "Indonesia", "Ireland", "Israel", "Italy", "Japan", "Jordan", "Kenya",
+    "Latvia", "Lesotho", "Lithuania", "Luxembourg", "Madagascar", "Malaysia",
+    "Mexico", "Mongolia", "Montenegro", "Morocco", "Namibia", "Nepal",
+    "Netherlands", "New Zealand", "Nigeria", "North Macedonia", "Norway",
+    "Pakistan", "Panama", "Paraguay", "Peru", "Philippines", "Poland",
+    "Portugal", "Romania", "Russia", "Rwanda", "Saudi Arabia", "Serbia",
+    "Singapore", "Slovakia", "Slovenia", "South Africa", "South Korea",
+    "Spain", "Sri Lanka", "Sweden", "Switzerland", "Taiwan", "Tanzania",
+    "Thailand", "Tunisia", "Turkey", "Uganda", "Ukraine",
+    "United Arab Emirates", "United Kingdom", "United States", "Uruguay",
+    "Vietnam", "Zambia", "Zimbabwe"
+]
+
+DIRECTIONS = ["north", "south", "east", "west", "central"]
+
+_model: Any = None
+_processor: Any = None
+_torch: Any = None
+_device = "cpu"
+
+
+@dataclass
+class Candidate:
+    name: str
+    score: float
 
 
 @dataclass
@@ -18,82 +53,131 @@ class ScanResult:
     image_mode: str
     brightness: float
     saturation: float
-    ocr_text: str
-    notes: list[str]
+    ocr_text: str = ""
+    countries: list[Candidate] = field(default_factory=list)
+    region: Candidate | None = None
+    notes: list[str] = field(default_factory=list)
+    ai_available: bool = False
+    device: str = "not loaded"
+
+
+def prepare_image(path: str | Path) -> Image.Image:
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        image.load()
+    return image
 
 
 def _image_stats(image: Image.Image) -> tuple[float, float]:
-    rgb = image.convert("RGB").resize((160, 90))
-    stats = ImageStat.Stat(rgb)
-    brightness = sum(stats.mean) / 3
-
-    hsv = rgb.convert("HSV")
-    saturation = ImageStat.Stat(hsv).mean[1]
+    small = image.resize((160, 90))
+    brightness = sum(ImageStat.Stat(small).mean) / 3
+    saturation = ImageStat.Stat(small.convert("HSV")).mean[1]
     return round(brightness, 1), round(saturation, 1)
 
 
-def _read_text(image: Image.Image) -> tuple[str, Optional[str]]:
+def _load_ai() -> None:
+    global _model, _processor, _torch, _device
+    if _model is not None:
+        return
+
+    try:
+        import torch
+        from transformers import CLIPModel, CLIPProcessor
+    except ImportError as exc:
+        raise RuntimeError(
+            "AI packages are missing. Run: pip install -r requirements.txt"
+        ) from exc
+
+    _torch = torch
+    _device = "cuda" if torch.cuda.is_available() else "cpu"
+    _processor = CLIPProcessor.from_pretrained(MODEL_ID)
+    _model = CLIPModel.from_pretrained(MODEL_ID)
+    _model.to(_device)
+    _model.eval()
+
+
+def _rank(image: Image.Image, labels: list[str]) -> list[Candidate]:
+    _load_ai()
+    inputs = _processor(text=labels, images=image, return_tensors="pt", padding=True)
+    inputs = {key: value.to(_device) for key, value in inputs.items()}
+    with _torch.inference_mode():
+        output = _model(**inputs)
+        scores = output.logits_per_image[0].softmax(dim=0).detach().cpu().tolist()
+    ranked = [Candidate(label, float(score)) for label, score in zip(labels, scores)]
+    return sorted(ranked, key=lambda item: item.score, reverse=True)
+
+
+def _read_text(image: Image.Image) -> tuple[str, str | None]:
     try:
         import pytesseract
     except ImportError:
-        return "", "OCR package is not installed. Run: pip install -r requirements.txt"
+        return "", "OCR Python package is missing. Install the project requirements."
 
     try:
-        text = pytesseract.image_to_string(image)
-        return text.strip(), None
+        value = pytesseract.image_to_string(image).strip()
+        return value, None
     except Exception as exc:
         return "", (
-            "Tesseract OCR could not run. Install the Tesseract application "
-            "for Windows, then make sure tesseract.exe is on PATH. "
-            f"Details: {exc}"
+            "Tesseract OCR application was not found or could not start. "
+            "Install Tesseract for Windows and add tesseract.exe to PATH. "
+            f"Technical detail: {exc}"
         )
 
 
 def scan_image(path: str | Path, mode: str = "deep") -> ScanResult:
-    image = Image.open(path)
-    image.load()
+    image = prepare_image(path)
     brightness, saturation = _image_stats(image)
-
-    notes = [
-        f"Image dimensions: {image.width} × {image.height}",
-        f"Average brightness: {brightness}/255",
-        f"Average colour saturation: {saturation}/255",
-    ]
-
-    if mode in {"clues", "deep"}:
-        notes.append(
-            "Visual review: check road markings, sign shapes, language, "
-            "driving side, utility poles, vegetation and building style."
-        )
-
-    text, error = ("", None)
-    if mode in {"quick", "region", "deep"}:
-        text, error = _read_text(image)
-        if error:
-            notes.append(error)
-        elif text:
-            notes.append("OCR found text in the screenshot. Treat it as a clue, not proof.")
-        else:
-            notes.append("OCR did not find readable text.")
-
-    if mode == "quick":
-        notes = notes[:2] + notes[-1:]
-    elif mode == "region":
-        notes.append(
-            "A broad region cannot be inferred reliably from OCR alone. "
-            "Use the visible landscape and infrastructure clues as well."
-        )
-    elif mode == "deep":
-        notes.append(
-            "No exact pin, coordinates or live-game data are produced. "
-            "Compare several independent clues before choosing a country."
-        )
-
-    return ScanResult(
+    result = ScanResult(
         image_size=(image.width, image.height),
         image_mode=image.mode,
         brightness=brightness,
         saturation=saturation,
-        ocr_text=text,
-        notes=notes,
     )
+
+    if mode in {"quick", "region", "deep"}:
+        result.countries = _rank(image, COUNTRIES)[:5]
+        result.ai_available = True
+        result.device = _device
+        result.notes.append(
+            "Country ranking generated by StreetCLIP. Scores compare the listed "
+            "candidates and are not calibrated probabilities."
+        )
+
+    if mode in {"region", "deep"} and result.countries:
+        country = result.countries[0].name
+        region_labels = [
+            f"a street-level photograph in the {direction} of {country}"
+            for direction in DIRECTIONS
+        ]
+        region_scores = _rank(image, region_labels)
+        best = region_scores[0]
+        direction = best.name.split(" in the ", 1)[1].split(" of ", 1)[0]
+        result.region = Candidate(direction.title(), best.score)
+        result.notes.append(
+            f"Directional-region estimate is relative to the leading country "
+            f"candidate ({country}); treat it as experimental."
+        )
+
+    if mode in {"clues", "deep"}:
+        result.ocr_text, error = _read_text(image)
+        if error:
+            result.notes.append(error)
+        elif result.ocr_text:
+            result.notes.append("OCR extracted visible text; verify spelling manually.")
+        else:
+            result.notes.append("OCR did not detect readable text.")
+
+    result.notes.extend([
+        f"Image dimensions: {image.width} × {image.height}",
+        f"Average brightness: {brightness}/255 (descriptive only)",
+        f"Average saturation: {saturation}/255 (descriptive only)",
+    ])
+
+    if not result.ai_available:
+        result.notes.append("AI country ranking was not requested in this scan mode.")
+
+    result.notes.append(
+        "Use this for post-round review. It does not read live game traffic, "
+        "show coordinates, or identify an exact pin."
+    )
+    return result
