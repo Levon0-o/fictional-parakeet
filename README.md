@@ -35,7 +35,7 @@ from signs for manual verification.
 - Windows 10/11, 64-bit.
 - Python 3.10–3.12 recommended.
 - At least 8 GB RAM; 16 GB or more recommended.
-- About 4 GB of free disk space for packages and the model cache.
+- At least 6 GB of free disk space for packages, temporary downloads and the model cache.
 - Internet connection for the one-time model download.
 - CPU works. A compatible NVIDIA GPU can accelerate inference.
 
